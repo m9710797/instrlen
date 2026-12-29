@@ -1,0 +1,874 @@
+; SPDX-License-Identifier: GPL-3.0-or-later
+; Copyright (C) 2026 Wouter Vermaelen
+;
+; instrlen -- measure the length of (undocumented) Z80 / R800 instructions
+;
+; MSX-DOS .COM program, meant to run on real hardware.
+;
+; Control-flow instructions (jumps, calls, returns) and instructions
+; that move SP by a few bytes (PUSH, POP, INC SP, ...) are also executed.
+; All places they can end up are filled with RST 8 instructions.
+;
+; Usage:  INSTRLEN [xx [xx [xx]]] [-xx ...]
+;
+;       xx      prefix byte (two hex digits), at most 3
+;       -xx     do not probe this value of b (e.g. because it hung in
+;               an earlier run), can be repeated
+;
+; Does 256 probes: for each b in 00..FF the byte sequence
+;       <prefix bytes> b
+; is executed. The result is shown in a 16x16 grid, three characters per
+; probe. The first is always the length: the total number of bytes
+; consumed, prefix included (10 and 11 show as ':' and ';'). The other
+; two tell what else happened:
+;
+;       n       nothing special
+;       n+k     SP went up by k bytes   (POP: 1+2)
+;       n-k     SP went down by k bytes (PUSH: 1-2)
+;       nJa     jumped to an absolute address (operand bytes from the
+;               sled)
+;       nJr     jumped to a relative address
+;       nJh     jumped to the address in HL / IX / IY (or BC / DE)
+;       nC      call: jumped, and pushed a return address
+;       nR      return: jumped to the address that was on the stack
+;       E       excluded: not executed (on the exclusion list)
+;       S       skipped: not executed (-xx on the command line)
+;       !!!     anomaly (unexpected SP, unexpected landing address,
+;               code buffer or absolute pad got modified, or the two
+;               runs, see below, gave results that cannot be combined)
+;
+; Every probe is run twice: once with F = 0x00 and once with F = 0xFF.
+; So a conditional jump / call / return is taken in one run and not
+; taken in the other, and the run in which it is not taken gives the
+; length. For a call the pushed return address gives the length as well.
+; For an unconditional jump or return the length cannot be measured, it
+; is shown as '?'.
+;
+; B = 0x80 in both runs, so DJNZ always jumps.
+;
+; Probes run with interrupts disabled. There is no timeout: a probe that
+; never reaches an RST 8 hangs the program. Cells are printed as they
+; are measured, so the last thing on screen tells which probe was in
+; flight.
+;
+;
+; PRINCIPLE
+; ---------
+; The sequence under test is followed by a sled of RST 8 instructions:
+;
+;       sled:   <prefix> b  CF CF CF CF CF CF CF CF ...
+;
+; Whichever CF executes first pushes its own address + 1. So:
+;
+;       landing address = (pushed return address) - 1
+;       length          = landing address - sled
+;
+; Bytes of the sled that the instruction consumes as operands thus have
+; the value CF: addresses become 0xCFCF, displacements become -49.
+;
+; A control-flow instruction does not land in the sled. Every place it
+; can go to instead also holds CF bytes ("landing pads"):
+;
+;   relative jump       The sled sits inside a larger buffer of CF bytes
+;                       (codeBuf) that covers displacements -128..+127.
+;   absolute jump/call  0xCF00..0xCFFF is filled with CF. This covers
+;                       the target 0xCFCF, and also 0xCFxx (when the low
+;                       byte of the address is the probed byte b).
+;   JP (HL) and such    The scratch area that the pointer registers
+;                       point to is filled with CF.
+;   return              The two words above the initial SP hold the
+;                       address of a dedicated CF byte (retPad).
+;
+; SP is compared with its initial value (after correcting for the push
+; that RST 8 does). A change of -8..+8 bytes is accepted: that is 4 PUSH
+; or 4 POP instructions. The 8 words above the initial SP all hold the
+; address of retPad, so a return after a few POPs still lands there.
+;
+; The landing address together with the SP change tells what happened:
+;
+;       sled,   SP + k          no jump (k != 0: PUSH, POP, ...)
+;       pad,    SP + 0          jump
+;       pad,    SP - 2          call, if the pushed word is a possible
+;                               return address
+;       retPad, SP + 2          return
+;
+; Limitations:
+;   - A relative jump forward with a small user-specified displacement
+;     (e.g. "INSTRLEN 18" for b = 00..08) lands in the same place as a
+;     longer instruction would, and is shown as a length.
+;   - A user-specified relative jump with displacement FE jumps to
+;     itself and hangs: use "INSTRLEN 18 -FE".
+;   - A jump, call or return after a user-specified PUSH or POP shows
+;     as '!!!': the SP change no longer tells them apart.
+;   - No protection against a user-specified prefix that sends a jump
+;     outside the landing pads (e.g. "INSTRLEN C3 12" jumps to 0xbb12),
+;     or that is otherwise harmful (e.g. "INSTRLEN F3 76" = DI, HALT).
+;
+;
+; MEMORY LAYOUT
+; -------------
+;       0x0008..0x000A  JP rst8Handler    (original 3 bytes saved/restored)
+;       0x0100..        this program: code, tables, variables,
+;                       code buffer, probe stack
+;       0x8000..0x80FF  scratch area, the pointer registers point to its
+;                       middle; landing pad for JP (HL)
+;       0xCF00..0xCFFF  landing pad for absolute jumps and calls
+;
+; Probes run with DI, but the probed code may do EI. Then the standard
+; interrupt handler at 0x0038 can still run on the probe stack, so that
+; stack needs room for it (say 256 bytes).
+;
+; The harness itself runs on the stack that MSX-DOS gave us. Its SP is
+; saved in a variable while a probe runs.
+
+MAX_PREFIX:     equ     3       ; -> sequences of up to 4 bytes
+SLED_LEN:       equ     8       ; an instruction is at most this many
+                                ; bytes longer than the probed sequence
+PRE_LEN:        equ     128     ; CF bytes in front of the sled
+POST_LEN:       equ     160     ; the sled: sequence + CF bytes
+CODE_SIZE:      equ     PRE_LEN + POST_LEN
+SP_RANGE:       equ     8       ; accepted change of SP: -8..+8 bytes
+POP_WORDS:      equ     8       ; words above the initial SP that hold
+                                ; the address of retPad
+SCRATCH:        equ     0x8080  ; BC, DE, HL, IX, IY during a probe
+                                ; (IX+d / IY+d then stay in 0x8000..0x80FF)
+SCRATCH_AREA:   equ     SCRATCH - 0x80  ; 256 bytes
+ABS_PAD:        equ     0xCF00  ; 256 bytes
+TPA_NEEDED:     equ     0xD100  ; ABS_PAD + room for the DOS stack
+
+BDOS:           equ     0x0005
+TPA_TOP:        equ     0x0006  ; address of the first byte above the TPA
+CMDLINE:        equ     0x0080  ; length byte, followed by the text
+RST8:           equ     0x0008
+
+                org     0x0100
+
+; ======================================================================
+; main
+
+main:           call    parseArgs
+                jp      c,usage
+
+                ; The scratch area and the absolute pad must lie inside
+                ; the TPA. (That they lie above this program is obvious
+                ; from the program size.)
+                ld      hl,(TPA_TOP)
+                ld      de,TPA_NEEDED
+                or      a
+                sbc     hl,de
+                jp      c,noMemory
+
+                ; install the RST 8 handler
+                ld      hl,RST8
+                ld      de,savedVector
+                ld      bc,3
+                ldir
+                ld      a,0xC3                  ; JP
+                ld      (RST8),a
+                ld      hl,rst8Handler
+                ld      (RST8 + 1),hl
+
+                ; header: program name, prefix bytes, column numbers
+                ld      de,titleTxt
+                call    printStr
+                ld      hl,prefix
+                ld      a,(prefixLen)
+                or      a
+                jr      z,titleDone
+                ld      b,a
+titleLoop:      push    bc
+                push    hl
+                ld      a,' '
+                call    putChar
+                pop     hl
+                push    hl
+                ld      a,(hl)
+                call    printHex
+                pop     hl
+                pop     bc
+                inc     hl
+                djnz    titleLoop
+titleDone:      ld      de,columnsTxt
+                call    printStr
+
+                ; the 256 probes; all loop state lives in memory
+mainLoop:       ld      a,(curByte)
+                and     0x0F
+                jr      nz,sameRow
+                ld      de,newlineTxt           ; start of a row: "x0: "
+                call    printStr
+                ld      a,(curByte)
+                rrca
+                rrca
+                rrca
+                rrca
+                call    printNibble
+                ld      de,rowTxt
+                call    printStr
+
+sameRow:        call    buildCode
+
+                ld      a,(skipLen)             ; in the skip list?
+                or      a
+                jr      z,notSkipped
+                ld      c,a
+                ld      b,0
+                ld      hl,skipList
+                ld      a,(curByte)
+                cpir
+                ld      a,'S'
+                jr      z,showLetter
+
+notSkipped:     call    isExcluded
+                ld      a,'E'
+                jr      c,showLetter
+
+                xor     a                       ; run 1: F = 0x00
+                call    probe
+                ld      hl,(result)
+                ld      (result0),hl
+                ld      a,(result + 2)
+                ld      (result0 + 2),a
+                ld      a,0xFF                  ; run 2: F = 0xFF
+                call    probe
+                call    merge
+                jr      showCell
+
+showLetter:     ld      hl,cell                 ; "S  " or "E  "
+                ld      (hl),a
+                inc     hl
+                ld      (hl),' '
+                inc     hl
+                ld      (hl),' '
+
+showCell:       ld      a,' '                   ; print right away
+                call    putChar
+                ld      a,(cell)
+                call    putChar
+                ld      a,(cell + 1)
+                call    putChar
+                ld      a,(cell + 2)
+                call    putChar
+                ld      hl,curByte
+                inc     (hl)
+                jr      nz,mainLoop
+
+                ; restore the RST 8 vector
+                ld      hl,savedVector
+                ld      de,RST8
+                ld      bc,3
+                ldir
+
+                ld      de,legendTxt
+                jr      printAndExit
+
+usage:          ld      de,usageTxt
+                jr      printAndExit
+noMemory:       ld      de,noMemoryTxt
+printAndExit:   call    printStr
+                jp      0
+
+
+; ======================================================================
+; merge
+;   in:  result0 = result of the run with F = 0x00
+;        result  = result of the run with F = 0xFF
+;   out: cell = what to show
+;
+; Equal results are shown as is. If one run did nothing special ("n  ")
+; and the other is a jump, call or return, then it is a conditional
+; instruction: show the jump, with the length n. Anything else is an
+; anomaly.
+
+merge:          ld      hl,result0
+                ld      de,result
+                ld      b,3
+mergeCmp:       ld      a,(de)
+                cp      (hl)
+                jr      nz,mergeDiffer
+                inc     hl
+                inc     de
+                djnz    mergeCmp
+
+                ld      hl,(result)             ; equal
+                ld      (cell),hl
+                ld      a,(result + 2)
+                ld      (cell + 2),a
+                ret
+
+mergeDiffer:    ld      hl,result0 + 1
+                ld      de,result + 1
+                ld      a,(hl)
+                cp      ' '
+                jr      z,mergePlain
+                ex      de,hl
+                ld      a,(hl)
+                cp      ' '
+                jr      nz,mergeBad
+
+mergePlain:     ld      a,(de)                  ; HL = "n  ", DE = the other
+                cp      'J'                     ;   (both + 1)
+                jr      z,mergeCond
+                cp      'C'
+                jr      z,mergeCond
+                cp      'R'
+                jr      nz,mergeBad
+mergeCond:      ld      (cell + 1),a
+                inc     de
+                ld      a,(de)
+                ld      (cell + 2),a
+                dec     hl
+                ld      a,(hl)
+                ld      (cell),a
+                ret
+
+mergeBad:       ld      a,'!'
+                ld      (cell),a
+                ld      (cell + 1),a
+                ld      (cell + 2),a
+                ret
+
+
+; ======================================================================
+; parseArgs
+;   out: prefix, prefixLen, skipList, skipLen filled in
+;        carry set on a syntax error or too many prefix bytes
+;
+; Tokens are "xx" (prefix byte) or "-xx" (skip), xx = two hex digits.
+; Spaces between tokens are optional.
+
+parseArgs:      ld      hl,CMDLINE
+                ld      e,(hl)
+                ld      d,0
+                inc     hl
+                push    hl
+                add     hl,de
+                ld      (hl),0                  ; terminate the text
+                pop     hl
+
+parseLoop:      ld      a,(hl)
+                inc     hl
+                or      a
+                ret     z                       ; end of text, carry clear
+                cp      ' '
+                jr      z,parseLoop
+                cp      '-'
+                jr      z,parseSkip
+
+                dec     hl                      ; prefix byte
+                call    parseHexByte
+                ret     c
+                ld      c,a
+                ld      a,(prefixLen)
+                cp      MAX_PREFIX
+                scf
+                ret     z                       ; too many
+                ld      de,prefix
+                call    storeByte
+                ld      (prefixLen),a
+                jr      parseLoop
+
+parseSkip:      call    parseHexByte
+                ret     c
+                ld      c,a
+                ld      a,(skipLen)
+                ld      de,skipList
+                call    storeByte
+                ld      (skipLen),a
+                jr      parseLoop
+
+; storeByte:  mem[DE + A] = C,  A = A + 1.   Preserves HL.
+storeByte:      push    hl
+                ld      l,a
+                ld      h,0
+                add     hl,de
+                ld      (hl),c
+                pop     hl
+                inc     a
+                ret
+
+; parseHexByte
+;   in:  HL = pointer to two hex digits
+;   out: A = value, HL advanced; carry set if not two hex digits
+;   changes: B
+parseHexByte:   call    parseHexDigit
+                ret     c
+                rlca
+                rlca
+                rlca
+                rlca
+                ld      b,a
+                call    parseHexDigit
+                ret     c
+                or      b                       ; clears carry
+                ret
+
+; parseHexDigit
+;   in:  HL = pointer to character
+;   out: A = value 0..15, HL advanced; carry set if not a hex digit
+parseHexDigit:  ld      a,(hl)
+                inc     hl
+                sub     '0'
+                ret     c
+                cp      10
+                ccf
+                ret     nc                      ; '0'..'9'
+                add     a,'0'
+                and     0xDF                    ; to upper case
+                sub     'A'
+                ret     c
+                cp      6
+                ccf
+                ret     c
+                add     a,10                    ; 'A'..'F', clears carry
+                ret
+
+
+; ======================================================================
+; buildCode
+;   codeRef = PRE_LEN x CF, prefix[0..prefixLen-1], curByte, CF, CF, ...
+;   codeBuf = copy of codeRef
+
+buildCode:      ld      hl,codeRef
+                ld      de,codeRef + 1
+                ld      bc,CODE_SIZE - 1
+                ld      (hl),0xCF
+                ldir
+
+                ld      de,seqRef
+                ld      a,(prefixLen)
+                or      a
+                jr      z,noPrefix
+                ld      c,a
+                ld      b,0
+                ld      hl,prefix
+                ldir
+noPrefix:       ld      a,(curByte)
+                ld      (de),a
+
+                ld      hl,codeRef
+                ld      de,codeBuf
+                ld      bc,CODE_SIZE
+                ldir
+                ret
+
+
+; ======================================================================
+; Console output via BDOS. These change all registers.
+
+; putChar:  print the character in A
+putChar:        ld      e,a
+                ld      c,2
+                jp      BDOS
+
+; printStr:  print the '$'-terminated string at DE
+printStr:       ld      c,9
+                jp      BDOS
+
+; printHex:  print A as two hex digits
+printHex:       push    af
+                rrca
+                rrca
+                rrca
+                rrca
+                call    printNibble
+                pop     af
+                ; fall through
+
+; printNibble:  print the low nibble of A as one hex digit
+printNibble:    and     0x0F
+                cp      10
+                sbc     a,0x69
+                daa
+                jr      putChar
+
+titleTxt:       db      "INSTRLEN$"
+columnsTxt:     db      13,10,"    0   1   2   3   4   5   6   7   8   9   A   B   C   D   E   F$"
+newlineTxt:     db      13,10,"$"
+rowTxt:         db      "0:$"
+legendTxt:      db      13,10
+                db      "n=length (?=unknown)  +k/-k=SP moved k bytes",13,10
+                db      "Ja/Jr/Jh=jump abs/rel/via reg  C=call  R=ret",13,10
+                db      "E=excluded  S=skipped  !!!=anomaly",13,10,"$"
+usageTxt:       db      "Usage: INSTRLEN [xx [xx [xx]]] [-xx ...]",13,10
+                db      "  xx   prefix byte (hex), at most 3",13,10
+                db      "  -xx  skip this probe",13,10,"$"
+noMemoryTxt:    db      "Not enough memory",13,10,"$"
+
+
+; ======================================================================
+; probe
+;   in:  A = value for the F register
+;        codeBuf and codeRef filled in, 0x0008 = JP rst8Handler
+;   out: result = three characters
+;   changes: all registers (including the shadow set), except SP
+;
+; An ordinary subroutine from the caller's point of view: it is entered
+; with CALL, and the RET at the end of rst8Handler returns to the caller.
+
+probe:          ld      (harnessSP),sp
+                ld      (probeF),a
+
+                ; (re)fill the landing pads
+                ld      hl,SCRATCH_AREA
+                call    fillPad
+                ld      hl,ABS_PAD
+                call    fillPad
+                ld      hl,probeStack
+                ld      de,retPad
+                ld      b,POP_WORDS
+retFill:        ld      (hl),e
+                inc     hl
+                ld      (hl),d
+                inc     hl
+                djnz    retFill
+
+                di                      ; stays off during the probe
+                ld      sp,probeStack
+                ld      a,(probeF)
+                ld      l,a
+                ld      h,0
+                push    hl
+                pop     af              ; A = 0, F = requested value
+                ld      bc,SCRATCH
+                ld      de,SCRATCH
+                ld      hl,SCRATCH
+                ld      ix,SCRATCH
+                ld      iy,SCRATCH
+                jp      sled
+
+; fillPad:  fill the 256 bytes at HL with CF
+fillPad:        ld      d,h
+                ld      e,l
+                inc     de
+                ld      (hl),0xCF
+                ld      bc,255
+                ldir
+                ret
+
+; Reached via the JP at 0x0008. No register can be trusted here, and SP
+; may be wrong too, so the first two instructions must not use the stack.
+;
+; The result is built in D, E, C (first, second, third character).
+
+rst8Handler:    di
+                ld      (probeSP),sp
+                ld      sp,(harnessSP)
+                im      1               ; undo a possible IM x
+                ei
+
+                ; B = change of SP by the probed code
+                ;   = probeSP + 2 - probeStack,  must be -8..+8
+                ld      hl,(probeSP)
+                ld      de,probeStack - 2 - SP_RANGE
+                or      a
+                sbc     hl,de           ; HL = change + SP_RANGE
+                ld      a,h
+                or      a
+                jp      nz,anomaly
+                ld      a,l
+                cp      2 * SP_RANGE + 1
+                jp      nc,anomaly
+                sub     SP_RANGE
+                ld      b,a
+
+                ; DE = landing address = address of the RST 8 that got
+                ; executed. (probeSP was checked, so it is safe to read.)
+                ld      hl,(probeSP)
+                ld      e,(hl)
+                inc     hl
+                ld      d,(hl)
+                dec     de
+
+                ; where did we land?
+                ld      hl,retPad
+                or      a
+                sbc     hl,de
+                jr      z,landRet
+                ld      a,d
+                cp      ABS_PAD / 256
+                jr      z,landAbs
+                cp      SCRATCH_AREA / 256
+                jr      z,landReg
+
+                ex      de,hl
+                ld      de,codeBuf
+                or      a
+                sbc     hl,de           ; HL = offset in codeBuf
+                jp      c,anomaly
+                ld      de,CODE_SIZE
+                or      a
+                sbc     hl,de
+                jp      nc,anomaly
+                ld      de,CODE_SIZE - PRE_LEN
+                add     hl,de           ; HL = landing address - sled
+                call    lenGlyph
+                jr      c,landRel
+
+                ; fell through into the sled
+                ld      d,a
+                ld      e,' '           ; "n  "
+                ld      c,e
+                ld      a,b
+                or      a
+                jr      z,checkMem
+                ld      e,'+'           ; "n+k" or "n-k"
+                jp      p,spGlyph
+                neg
+                ld      e,'-'
+spGlyph:        add     a,'0'
+                ld      c,a
+                jr      checkMem
+
+landRet:        ld      a,b             ; "?R "
+                cp      2
+                jr      nz,anomaly
+                ld      d,'?'
+                ld      e,'R'
+                ld      c,' '
+                jr      checkMem
+
+landAbs:        ld      c,'a'
+                jr      jumpOrCall
+landReg:        ld      c,'h'
+                jr      jumpOrCall
+landRel:        ld      c,'r'
+
+jumpOrCall:     ld      d,'?'           ; "?Ja", "?Jr", "?Jh"
+                ld      e,'J'
+                ld      a,b
+                or      a
+                jr      z,checkMem
+                cp      -2
+                jr      nz,anomaly
+
+                ; call: the length follows from the return address that
+                ; the call pushed: "nC "
+                ld      hl,(probeStack - 2)
+                ld      de,sled
+                or      a
+                sbc     hl,de
+                call    lenGlyph
+                jr      c,anomaly
+                ld      d,a
+                ld      e,'C'
+                ld      c,' '
+
+                ; the code buffer and the absolute pad must be unmodified
+checkMem:       push    de
+                push    bc
+                ld      hl,codeBuf
+                ld      de,codeRef
+                ld      bc,CODE_SIZE
+codeCmp:        ld      a,(de)
+                cpi
+                jr      nz,modified
+                inc     de
+                jp      pe,codeCmp
+
+                ld      hl,ABS_PAD
+                ld      bc,256
+                ld      a,0xCF
+padCmp:         cpi
+                jr      nz,modified
+                jp      pe,padCmp
+
+                pop     bc
+                pop     de
+                jr      storeResult
+
+modified:       pop     bc
+                pop     de
+anomaly:        ld      d,'!'
+                ld      e,d
+                ld      c,d
+
+storeResult:    ld      hl,result
+                ld      (hl),d
+                inc     hl
+                ld      (hl),e
+                inc     hl
+                ld      (hl),c
+                ret
+
+; lenGlyph
+;   in:  HL = (some address) - sled
+;   out: carry clear: HL is a possible length for the probed sequence,
+;                     seqLen <= HL < seqLen + SLED_LEN,  A = '0' + HL
+;        carry set:   it is not
+;   changes: A, DE, HL
+lenGlyph:       ld      a,(prefixLen)
+                inc     a
+                ld      e,a
+                ld      d,0             ; DE = seqLen = prefixLen + 1
+                or      a
+                sbc     hl,de
+                ret     c
+                ld      a,h
+                or      a
+                scf
+                ret     nz
+                ld      a,l
+                cp      SLED_LEN
+                ccf
+                ret     c
+                add     a,e
+                add     a,'0'           ; clears carry
+                ret
+
+
+; ======================================================================
+; isExcluded
+;   in:  codeRef filled in
+;   out: carry set -> do not execute this sequence
+;
+; This only decides whether the sequence gets executed. The sequence
+; itself is never modified: what is executed is always exactly
+; <prefix as given by the user> b.
+;
+; DD xx / FD xx is dangerous whenever xx on its own is, so the table
+; lookup skips over a leading DD/FD. Two of them in a row (DD DD, DD FD,
+; FD DD, FD FD) is excluded.
+;
+; Only the opcode bytes are looked at, so a prefix that is itself an
+; excluded instruction (e.g. "INSTRLEN D3") gives a grid of all 'E'.
+;
+; PUSH and POP instructions (also with DD / FD) at the start of the
+; sequence are skipped: the checks apply to the instruction after them.
+; So "INSTRLEN C5 C5 C5" probes PUSH BC, PUSH BC, PUSH BC, b. Other
+; complete instructions in the prefix are not recognized: after
+; "INSTRLEN 00" nothing is excluded.
+
+isExcluded:     ld      hl,seqRef
+                ld      a,(prefixLen)
+                inc     a
+                ld      b,a                     ; B = bytes left
+
+nextInstr:      ld      a,(hl)
+                call    isIndexPrefix
+                jr      nz,noIndex
+                dec     b
+                jr      z,notExcluded           ; just DD/FD on its own
+                inc     hl
+                ld      a,(hl)
+                call    isIndexPrefix
+                jr      z,excluded              ; two in a row
+
+noIndex:        ld      c,a                     ; PUSH / POP ?
+                and     0xCB                    ;   11xx0x01
+                cp      0xC1
+                ld      a,c
+                jr      nz,noPushPop
+                dec     b
+                jr      z,notExcluded           ; it is the last byte
+                inc     hl                      ; skip it: what follows
+                jr      nextInstr               ;   is a new instruction
+
+noPushPop:      cp      0xED
+                jr      z,edPrefix
+                ld      hl,mainExcl
+                ld      bc,MAIN_EXCL_LEN
+                jr      lookup
+
+edPrefix:       dec     b
+                jr      z,notExcluded           ; just ED on its own
+                inc     hl
+                ld      a,(hl)
+                ld      hl,edExcl
+                ld      bc,ED_EXCL_LEN
+
+lookup:         cpir
+                jr      z,excluded
+notExcluded:    or      a
+                ret
+excluded:       scf
+                ret
+
+; isIndexPrefix:  Z set if A is DD or FD.  Preserves all but flags.
+isIndexPrefix:  cp      0xDD
+                ret     z
+                cp      0xFD
+                ret
+
+; Excluded opcodes without prefix, or after DD / FD.
+mainExcl:       db      0x76                    ; HALT (probes run with DI)
+                db      0xC7,0xCF,0xD7,0xDF,0xE7,0xEF,0xF7,0xFF ; RST
+                db      0x31                    ; LD SP,nn
+                db      0xF9                    ; LD SP,HL / IX / IY
+                db      0x22                    ; LD (nn),HL / IX / IY
+                db      0x32                    ; LD (nn),A
+                db      0xD3                    ; OUT (n),A
+                db      0xDB                    ; IN A,(n)
+MAIN_EXCL_LEN:  equ     $ - mainExcl
+
+; Excluded opcodes after ED.
+edExcl:         db      0x7B                    ; LD SP,(nn)
+                db      0x43,0x53,0x63,0x73     ; LD (nn),BC / DE / HL / SP
+                db      0x40,0x48,0x50,0x58,0x60,0x68,0x70,0x78 ; IN r,(C)
+                db      0x41,0x49,0x51,0x59,0x61,0x69,0x71,0x79 ; OUT (C),r
+                db      0xA0,0xA1,0xA2,0xA3     ; LDI  CPI  INI  OUTI
+                db      0xA8,0xA9,0xAA,0xAB     ; LDD  CPD  IND  OUTD
+                db      0xB0,0xB1,0xB2,0xB3     ; LDIR CPIR INIR OTIR
+                db      0xB8,0xB9,0xBA,0xBB     ; LDDR CPDR INDR OTDR
+ED_EXCL_LEN:    equ     $ - edExcl
+
+; Deliberately NOT excluded:
+;       jumps, calls, returns (also RETN / RETI): end in a landing pad
+;       PUSH, POP, INC SP, DEC SP, EX (SP),HL: SP stays near the probe
+;               stack; the SP change is reported
+;       IM 0/1/2, DI, EI: rst8Handler restores IM 1 and EI. After an EI
+;               an interrupt can only come after the RST 8, and then SP
+;               is fine.
+;       ED 47   LD I,A  only matters in IM 2
+
+
+; ======================================================================
+; FUTURE WORK: probing the remaining excluded instructions
+;
+; The exclusion lists follow the Z80 decoding, also for the undocumented
+; combinations. E.g. DD F9 is excluded because on Z80 it is LD SP,IX.
+; What R800 does with those is unknown, and this program cannot find out.
+;
+; Ideas, along the same lines as the landing pads:
+;
+;   LD SP,nn            SP becomes 0xCFCF or SCRATCH, the RST 8 pushes
+;   LD SP,HL            there. Harmless since we own those areas; the
+;   LD SP,(nn)          handler sees the new SP.
+;   LD (nn),HL / A      Writes to 0xCFCF: we own it.
+;
+; Still awkward:
+;   RST n (n != 8)      Fixed targets in page 0 that MSX-DOS uses (0x00,
+;                       0x30, 0x38, ...): would need temporary patches.
+;   IN, OUT             Port CF, or BC = SCRATCH: check what is there.
+;   block instructions  Need controlled BC, DE and HL.
+;   HALT                Needs EI, and then an interrupt can come while
+;                       SP is not what the interrupt handler needs.
+
+
+; ======================================================================
+; Variables
+
+harnessSP:      dw      0               ; SP of the harness during a probe
+probeSP:        dw      0               ; SP as seen by rst8Handler
+savedVector:    ds      3               ; original content of 0x0008..0x000A
+curByte:        db      0               ; b, the byte being probed
+probeF:         db      0               ; F register at the start of a probe
+result:         ds      3               ; result of the last probe
+result0:        ds      3               ; result of the run with F = 0x00
+cell:           ds      3               ; what gets printed
+prefixLen:      db      0
+prefix:         ds      MAX_PREFIX
+skipLen:        db      0
+skipList:       ds      64              ; more than fit on a command line
+
+codeRef:        ds      CODE_SIZE       ; reference copy of codeBuf
+seqRef:         equ     codeRef + PRE_LEN
+
+codeBuf:        ds      CODE_SIZE       ; the code that gets executed
+sled:           equ     codeBuf + PRE_LEN
+
+retPad:         rst     8               ; landing pad for returns
+
+                ds      256             ; room for the standard ISR
+probeStack:                             ; initial SP for a probe
+                ds      2 * POP_WORDS   ; POP_WORDS x address of retPad
